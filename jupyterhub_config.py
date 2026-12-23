@@ -1,86 +1,148 @@
-# Configuration file for jupyterhub.
+# Configuration file for JupyterHub 6.3.x.
 
+import logging
 import os
-import re
+import sys
 from pathlib import Path
 
-import nativeauthenticator
+# Ensure sibling modules (env_authenticator.py) are importable regardless of cwd.
+_CONFIG_DIR = str(Path(__file__).resolve().parent)
+if _CONFIG_DIR not in sys.path:
+    sys.path.insert(0, _CONFIG_DIR)
 
-try:
-    JUPYTERHUB_PORT = int(os.getenv("JUPYTERHUB_PORT"))
-except Exception as e:
-    print(f"{e=}")
-    JUPYTERHUB_PORT = 8001
+from env_authenticator import (
+    USERNAME_PATTERN,
+    EnvAuthenticator,
+    load_users,
+    parse_admin_users,
+)
 
-DOCKER_NETWORK_NAME = os.getenv("DOCKER_NETWORK_NAME", "jetforge-docker_jf_net")
+log = logging.getLogger("jupyterhub.config")
+
+JUPYTERHUB_PORT = int(os.getenv("JUPYTERHUB_PORT", "28002"))
+JUPYTERHUB_UI_PORT = int(os.getenv("JUPYTERHUB_UI_PORT", "28001"))
+APPPREFIX_JUPYTERHUB = os.getenv("APPPREFIX_JUPYTERHUB", "jupyterhub").strip("/")
+BASE_URL = f"/{APPPREFIX_JUPYTERHUB}" if APPPREFIX_JUPYTERHUB else "/"
+
+DOCKER_NETWORK_NAME = os.getenv("DOCKER_NETWORK_NAME", "jfc_net")
 DOCKER_SPAWNER_IMAGE = os.getenv(
     "DOCKER_SPAWNER_IMAGE", "quay.io/jupyter/minimal-notebook:python-3.13.11"
 )
+DOCKER_SPAWNER_PULL_POLICY = os.getenv("DOCKER_SPAWNER_PULL_POLICY", "ifnotpresent")
 
-
-def sanitize_username(username: str) -> str:
-    """Keep only '.', '_', and alphanumeric characters (removes spaces, etc)."""
-    results = re.sub(r"[^a-zA-Z0-9._]", "", username)
-    return results.lower()
-
-
-_admin_users = os.getenv("ADMIN_USERS", "jujuadmin,jujuroot")
-ADMIN_USERS = set(
-    sanitize_username(user)
-    for user in _admin_users.split(",")
-    if sanitize_username(user)
+USERS = load_users(
+    raw_env=os.getenv("JUPYTERHUB_USERS", ""),
+    users_file=os.getenv("JUPYTERHUB_USERS_FILE") or None,
 )
+ADMIN_USERS = parse_admin_users(os.getenv("ADMIN_USERS", ""))
 
-c = get_config()
+if not USERS:
+    log.warning(
+        "No JupyterHub users configured in JUPYTERHUB_USERS or JUPYTERHUB_USERS_FILE; "
+        "no one will be able to log in until accounts are declared."
+    )
+
+missing_admins = sorted(ADMIN_USERS - set(USERS))
+if missing_admins:
+    log.warning(
+        "ADMIN_USERS contains account(s) not declared in JUPYTERHUB_USERS: %s",
+        ", ".join(missing_admins),
+    )
+
+c = get_config()  # noqa: F821
 
 # --- Network & URL Configuration ---
-# Reverse proxy setup using nginx to route /jupyterhub/ to JupyterHub
-c.JupyterHub.base_url = "/jupyterhub"
+# Reverse proxy (nginx) forwards /<APPPREFIX_JUPYTERHUB>/ intact to this bind_url.
+c.JupyterHub.bind_url = f"http://0.0.0.0:{JUPYTERHUB_UI_PORT}{BASE_URL}"
 
-# Listen on all interfaces
+public_url = os.getenv("JUPYTERHUB_PUBLIC_URL", "").strip()
+if public_url:
+    c.JupyterHub.public_url = public_url
+
+# Hub internal API listener and address reachable by spawned containers and services.
 c.JupyterHub.hub_ip = "0.0.0.0"
 c.JupyterHub.hub_port = JUPYTERHUB_PORT
+c.JupyterHub.hub_connect_ip = os.getenv("JUPYTERHUB_HUB_CONNECT_IP", "jupyterhub")
 
-# --- Authentication ---
-c.JupyterHub.authenticator_class = "native"
-c.JupyterHub.template_paths = [
-    f"{os.path.dirname(nativeauthenticator.__file__)}/templates/"
-]
-c.Authenticator.admin_users = ADMIN_USERS
-c.Authenticator.allow_all = True
+# --- Authentication (Declarative .env / file-backed) ---
+c.JupyterHub.authenticator_class = EnvAuthenticator
+c.EnvAuthenticator.users = USERS
+c.EnvAuthenticator.allowed_failed_logins = int(
+    os.getenv("JUPYTERHUB_ALLOWED_FAILED_LOGINS", "5")
+)
+c.EnvAuthenticator.lockout_seconds = int(
+    os.getenv("JUPYTERHUB_LOCKOUT_SECONDS", "600")
+)
+c.Authenticator.allow_all = False
+c.Authenticator.allowed_users = set(USERS)
+c.Authenticator.admin_users = ADMIN_USERS & set(USERS)
+c.Authenticator.username_pattern = USERNAME_PATTERN
 
 # --- Spawner (Docker) ---
 c.JupyterHub.spawner_class = "dockerspawner.DockerSpawner"
-
-# The Docker Network.
 c.DockerSpawner.network_name = DOCKER_NETWORK_NAME
-
-# How spawned containers reach the Hub
-c.DockerSpawner.hub_connect_url = f"http://jupyterhub:{JUPYTERHUB_PORT}"
 c.DockerSpawner.use_internal_ip = True
 
 # Container settings
 c.DockerSpawner.image = DOCKER_SPAWNER_IMAGE
-c.DockerSpawner.pull_policy = "ifnotpresent"
+c.DockerSpawner.pull_policy = DOCKER_SPAWNER_PULL_POLICY
 c.DockerSpawner.remove = True  # Delete container when server stops
-c.Spawner.mem_limit = "2G"
+c.Spawner.mem_limit = os.getenv("JUPYTERHUB_MEM_LIMIT", "2G")
+c.Spawner.cpu_limit = float(os.getenv("JUPYTERHUB_CPU_LIMIT", "2"))
+c.DockerSpawner.extra_host_config = {
+    "pids_limit": int(os.getenv("JUPYTERHUB_PIDS_LIMIT", "256")),
+}
 
 # --- User Persistence ---
-# Map a volume so users don't lose files when their container restarts
-# jovyan is the default user in jupyter/minimal-notebook image
-notebook_dir = os.environ.get("NOTEBOOK_DIR") or "/home/jovyan/work"
+# Map a named volume so users keep their files across container restarts.
+notebook_dir = os.getenv("NOTEBOOK_DIR") or "/home/jovyan/work"
 c.DockerSpawner.notebook_dir = notebook_dir
 c.DockerSpawner.volumes = {"jupyterhub-user-{username}": notebook_dir}
 
-# --- Data Persistence ---
-# Persist the Hub database
-# c.JupyterHub.db_url = "sqlite:////srv/jupyterhub/jupyterhub.sqlite"
-datashare_dir = Path(os.getenv("APPDATA", "/datashare")) / "jupyterhub"
-datashare_dir.mkdir(parents=True, exist_ok=True)
-c.JupyterHub.db_url = f"sqlite:///{datashare_dir}/jupyterhub.sqlite"
+# --- Data & Secret Persistence ---
+# SQLite lives on dbdata/jupyterhub (mounted at /dbdata) so backup tooling quiesces it.
+dbdata_dir = Path(os.getenv("DBDATA", "/dbdata"))
+dbdata_dir.mkdir(parents=True, exist_ok=True)
+c.JupyterHub.db_url = f"sqlite:///{dbdata_dir}/jupyterhub.sqlite"
 
+# Persist cookie secret and JupyterHub 6.3 OIDC token-signing keys across container recreates.
+appdata_dir = Path(os.getenv("APPDATA", "/appdata"))
+appdata_dir.mkdir(parents=True, exist_ok=True)
+c.JupyterHub.cookie_secret_file = str(appdata_dir / "jupyterhub_cookie_secret")
+c.JupyterHub.token_signing_keys_dir = str(appdata_dir / "jupyterhub_token_keys")
 
-# --- Resource management configurations ---
+# --- Resource Management & Idle Culling ---
 c.JupyterHub.shutdown_on_logout = True
-c.JupyterHub.active_server_limit = 10
-c.JupyterHub.named_server_limit_per_user = 2
+c.JupyterHub.cleanup_servers = False  # Keep running notebooks alive across Hub restarts
+c.JupyterHub.active_server_limit = int(
+    os.getenv("JUPYTERHUB_ACTIVE_SERVER_LIMIT", "10")
+)
+c.JupyterHub.named_server_limit_per_user = int(
+    os.getenv("JUPYTERHUB_NAMED_SERVER_LIMIT_PER_USER", "2")
+)
+
+idle_timeout = int(os.getenv("JUPYTERHUB_IDLE_TIMEOUT", "3600"))
+if idle_timeout > 0:
+    c.JupyterHub.load_roles = [
+        {
+            "name": "jupyterhub-idle-culler-role",
+            "scopes": [
+                "list:users",
+                "read:users:activity",
+                "read:servers",
+                "delete:servers",
+            ],
+            "services": ["jupyterhub-idle-culler-service"],
+        }
+    ]
+    c.JupyterHub.services = [
+        {
+            "name": "jupyterhub-idle-culler-service",
+            "command": [
+                sys.executable,
+                "-m",
+                "jupyterhub_idle_culler",
+                f"--timeout={idle_timeout}",
+            ],
+        }
+    ]
