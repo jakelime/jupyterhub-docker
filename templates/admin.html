@@ -1,0 +1,76 @@
+{% extends "page.html" %}
+
+{% block main %}
+  <div id="react-admin-hook">
+    <script id="jupyterhub-admin-config">
+      window.api_page_limit = parseInt("{{ api_page_limit|safe }}");
+      window.base_url = "{{ base_url|safe }}";
+    </script>
+    <script src="{{ static_url('js/admin-react.js') }}"></script>
+  </div>
+{% endblock main %}
+
+{% block script %}
+  {{ super() }}
+  <script type="text/javascript">
+    document.addEventListener("DOMContentLoaded", function () {
+      fetch("{{ base_url }}admin/user-emails", {
+        credentials: "same-origin",
+        headers: {"Accept": "application/json"}
+      })
+        .then((response) => {
+          if (!response.ok) throw new Error("Email list unavailable");
+          return response.json();
+        })
+        .then((data) => {
+          const emails = data.emails || {};
+
+          const addEmailColumn = () => {
+            document.querySelectorAll(".admin-table-head tr").forEach((headerRow) => {
+              const userHeader = headerRow.querySelector("#user-header");
+              if (userHeader && !headerRow.querySelector("#email-header")) {
+                const emailHeader = document.createElement("th");
+                emailHeader.id = "email-header";
+                emailHeader.textContent = "Email";
+                userHeader.insertAdjacentElement("afterend", emailHeader);
+              }
+            });
+
+            document.querySelectorAll("tbody tr.user-row").forEach((row) => {
+              if (row.querySelector(".env-auth-email")) return;
+              const nameCell = row.querySelector("[data-testid='user-row-name']");
+              const nameNode = nameCell
+                ? nameCell.querySelector("[data-testid^='user-name-div-']")
+                : null;
+              const username = nameNode ? nameNode.textContent.trim() : "";
+              const emailCell = document.createElement("td");
+              emailCell.className = "env-auth-email";
+              emailCell.textContent = emails[username] || "";
+              const serverCell = row.querySelector("[data-testid='user-row-server']");
+              if (nameCell && serverCell) {
+                serverCell.insertAdjacentElement("beforebegin", emailCell);
+              }
+            });
+
+            document.querySelectorAll("tr[data-testid$='-detail'] td[colspan]").forEach((detailCell) => {
+              detailCell.setAttribute("colspan", "8");
+            });
+          };
+
+          addEmailColumn();
+          const observer = new MutationObserver(addEmailColumn);
+          observer.observe(document.getElementById("react-admin-hook") || document.body, {
+            childList: true,
+            subtree: true
+          });
+        })
+        .catch((error) => console.error(error));
+    });
+  </script>
+{% endblock script %}
+
+{% block footer %}
+  <div class="py-2 px-4 bg-body-tertiary small version_footer">
+    JupyterHub {{ server_version }}
+  </div>
+{% endblock footer %}

@@ -1,0 +1,64 @@
+{% extends "page.html" %}
+
+{% block title %}Create Account — JupyterHub{% endblock title %}
+
+{% block main %}
+  <div class="container py-4">
+    <div class="row justify-content-center">
+      <div class="col-md-7 col-lg-6">
+        <h1 class="h4 mb-3">Create JupyterHub account</h1>
+        <p class="text-body-secondary">
+          Registration requires a unique <code>@stengg.com</code> email address.
+        </p>
+        {% if result_message %}
+          <div class="alert {{ alert }}" role="alert">{{ result_message }}</div>
+        {% endif %}
+        <form action="{{ base_url }}signup" method="post">
+          <input type="hidden" name="_xsrf" value="{{ xsrf_token }}" />
+          <div class="mb-3">
+            <label class="form-label" for="username">Username</label>
+            <input class="form-control"
+                   id="username"
+                   name="username"
+                   autocomplete="username"
+                   minlength="1"
+                   maxlength="64"
+                   required />
+          </div>
+          <div class="mb-3">
+            <label class="form-label" for="email">Company email</label>
+            <input class="form-control"
+                   id="email"
+                   name="email"
+                   type="email"
+                   placeholder="name@stengg.com"
+                   autocomplete="email"
+                   required />
+          </div>
+          <div class="mb-3">
+            <label class="form-label" for="password">Password</label>
+            <input class="form-control"
+                   id="password"
+                   name="password"
+                   type="password"
+                   autocomplete="new-password"
+                   minlength="{{ min_password_length }}"
+                   required />
+          </div>
+          <div class="mb-3">
+            <label class="form-label" for="confirmation">Confirm password</label>
+            <input class="form-control"
+                   id="confirmation"
+                   name="confirmation"
+                   type="password"
+                   autocomplete="new-password"
+                   minlength="{{ min_password_length }}"
+                   required />
+          </div>
+          <button class="btn btn-primary" type="submit">Create Account</button>
+          <a class="btn btn-link" href="{{ base_url }}login">Back to sign in</a>
+        </form>
+      </div>
+    </div>
+  </div>
+{% endblock main %}
