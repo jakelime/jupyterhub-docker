@@ -20,10 +20,13 @@ import hmac
 import json
 import re
 import secrets
+import sqlite3
 import sys
 import time
 from collections.abc import Mapping, Sequence
+from contextlib import closing
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, Self, override
 
@@ -284,19 +287,173 @@ class LoginRateLimiter:
         self._failures.pop(username, None)
 
 
+def _seed_digest(env_secret: str) -> str:
+    """Return a SHA-256 hex digest of an .env secret to detect admin resets."""
+    return hashlib.sha256(env_secret.encode("utf-8")).hexdigest()
+
+
+class PasswordStore:
+    """SQLite-backed store for self-service password overrides.
+
+    Stores user-changed ``scrypt:`` hashes in an ``env_auth_passwords`` table inside
+    ``jupyterhub.sqlite`` (or another configured SQLite file). Each row records the
+    SHA-256 digest of the user's ``.env`` secret so that:
+
+    - Normal container restarts preserve user-changed passwords.
+    - Admin rotation of a user's ``.env`` entry automatically clears the stale override.
+    """
+
+    TABLE_NAME: Final = "env_auth_passwords"
+
+    def __init__(self, db_path: str | Path) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._ensure_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        return sqlite3.connect(self.db_path, timeout=15.0)
+
+    def _ensure_schema(self) -> None:
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS {self.TABLE_NAME} (
+                    username TEXT PRIMARY KEY,
+                    password_hash TEXT NOT NULL,
+                    env_seed_digest TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+
+    def get_override(self, username: str, env_secret: str) -> str | None:
+        """Return the active DB password hash if it still matches ``env_secret``."""
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                f"SELECT password_hash, env_seed_digest FROM {self.TABLE_NAME} WHERE username = ?",
+                (username,),
+            ).fetchone()
+        if row is None:
+            return None
+        password_hash, stored_digest = row
+        if not hmac.compare_digest(stored_digest, _seed_digest(env_secret)):
+            return None
+        return str(password_hash)
+
+    def set_password(self, username: str, password_hash: str, env_secret: str) -> None:
+        """Insert or update a user's password hash bound to their current ``.env`` secret."""
+        now_iso = datetime.now(UTC).isoformat()
+        digest = _seed_digest(env_secret)
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                f"""
+                INSERT INTO {self.TABLE_NAME}
+                    (username, password_hash, env_seed_digest, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(username) DO UPDATE SET
+                    password_hash = excluded.password_hash,
+                    env_seed_digest = excluded.env_seed_digest,
+                    updated_at = excluded.updated_at
+                """,
+                (username, password_hash, digest, now_iso),
+            )
+
+    def clear_password(self, username: str) -> bool:
+        """Delete a stored password override for ``username``; return True if a row existed."""
+        with closing(self._connect()) as conn, conn:
+            cursor = conn.execute(
+                f"DELETE FROM {self.TABLE_NAME} WHERE username = ?",
+                (username,),
+            )
+            return cursor.rowcount > 0
+
+    def reconcile(self, env_users: Mapping[str, str]) -> list[str]:
+        """Clear overrides whose ``.env`` secret has been rotated by an admin."""
+        if not env_users:
+            return []
+        reset_users: list[str] = []
+        with closing(self._connect()) as conn, conn:
+            rows = conn.execute(
+                f"SELECT username, env_seed_digest FROM {self.TABLE_NAME}"
+            ).fetchall()
+            for username, stored_digest in rows:
+                env_secret = env_users.get(username)
+                if env_secret is None:
+                    continue
+                if not hmac.compare_digest(stored_digest, _seed_digest(env_secret)):
+                    conn.execute(
+                        f"DELETE FROM {self.TABLE_NAME} WHERE username = ?",
+                        (username,),
+                    )
+                    reset_users.append(str(username))
+        return reset_users
+
+
 try:
     from jupyterhub.auth import Authenticator as _JupyterHubAuthenticator
+    from jupyterhub.handlers import BaseHandler as _JupyterHubBaseHandler
+    from tornado import web as _tornado_web
     from traitlets import Dict as _TraitletDict
     from traitlets import Integer as _TraitletInteger
     from traitlets import Unicode as _TraitletUnicode
 except ImportError:  # pragma: no cover - allows CLI usage on host without jupyterhub
     _JupyterHubAuthenticator = None
+    _JupyterHubBaseHandler = None
+    _tornado_web = None
 
 
-if _JupyterHubAuthenticator is not None:
+if (
+    _JupyterHubAuthenticator is not None
+    and _JupyterHubBaseHandler is not None
+    and _tornado_web is not None
+):
+
+    class ChangePasswordHandler(_JupyterHubBaseHandler):
+        """Self-service password change handler at ``/hub/change-password``."""
+
+        @_tornado_web.authenticated
+        async def get(self) -> None:
+            user = self.current_user
+            if user is None:
+                raise _tornado_web.HTTPError(403)
+            html = await self.render_template(
+                "change-password.html",
+                user_name=user.name,
+                min_password_length=self.authenticator.minimum_password_length,
+                result_message=None,
+                alert=None,
+            )
+            self.finish(html)
+
+        @_tornado_web.authenticated
+        async def post(self) -> None:
+            user = self.current_user
+            if user is None:
+                raise _tornado_web.HTTPError(403)
+
+            current_password = self.get_body_argument("current_password", "", strip=False)
+            new_password = self.get_body_argument("new_password", "", strip=False)
+            confirm_password = self.get_body_argument("confirm_password", "", strip=False)
+
+            ok, message = self.authenticator.change_password(
+                user.name,
+                current_password,
+                new_password,
+                confirm_password,
+            )
+            html = await self.render_template(
+                "change-password.html",
+                user_name=user.name,
+                min_password_length=self.authenticator.minimum_password_length,
+                result_message=message,
+                alert="alert-success" if ok else "alert-danger",
+            )
+            self.finish(html)
 
     class EnvAuthenticator(_JupyterHubAuthenticator):
-        """JupyterHub Authenticator backed by declarative username -> secret mapping."""
+        """JupyterHub Authenticator backed by declarative username -> secret mapping
+        with optional SQLite-persisted self-service password changes.
+        """
 
         users = _TraitletDict(
             key_trait=_TraitletUnicode(),
@@ -306,6 +463,22 @@ if _JupyterHubAuthenticator is not None:
                 "Mapping of username -> scrypt password hash (or plaintext password). "
                 "Generate hashes with `uv run python src-jupyterhub/env_authenticator.py hash-password`."
             ),
+        )
+
+        password_db_path = _TraitletUnicode(
+            "",
+            config=True,
+            help=(
+                "Path to SQLite database file (e.g. /dbdata/jupyterhub.sqlite) storing "
+                "self-service password changes in table `env_auth_passwords`. "
+                "Leave empty to disable self-service password changes."
+            ),
+        )
+
+        minimum_password_length = _TraitletInteger(
+            8,
+            config=True,
+            help="Minimum length enforced when a user sets a new password.",
         )
 
         allowed_failed_logins = _TraitletInteger(
@@ -330,6 +503,17 @@ if _JupyterHubAuthenticator is not None:
                 max_failures=self.allowed_failed_logins,
                 lockout_seconds=self.lockout_seconds,
             )
+            self._password_store: PasswordStore | None = (
+                PasswordStore(self.password_db_path) if self.password_db_path else None
+            )
+            if self._password_store is not None:
+                reset_users = self._password_store.reconcile(self._normalized_users)
+                if reset_users:
+                    self.log.info(
+                        "Cleared stored password override(s) after .env rotation for user(s): %s",
+                        ", ".join(sorted(reset_users)),
+                    )
+
             plaintext_users = sorted(
                 user
                 for user, secret in self._normalized_users.items()
@@ -342,6 +526,75 @@ if _JupyterHubAuthenticator is not None:
                     "`python3 /srv/jupyterhub/env_authenticator.py hash-password`.",
                     ", ".join(plaintext_users),
                 )
+
+        def _effective_secret(self, username: str) -> str | None:
+            env_secret = self._normalized_users.get(username)
+            if env_secret is None:
+                return None
+            if self._password_store is not None:
+                override_hash = self._password_store.get_override(username, env_secret)
+                if override_hash is not None:
+                    return override_hash
+            return env_secret
+
+        def change_password(
+            self,
+            username: str,
+            current_password: str,
+            new_password: str,
+            confirm_password: str,
+        ) -> tuple[bool, str]:
+            """Validate and persist a self-service password change for ``username``."""
+            if self._password_store is None:
+                return False, "Self-service password changes are disabled on this Hub."
+
+            normalized = self.normalize_username(username.strip())
+            env_secret = self._normalized_users.get(normalized)
+            if env_secret is None:
+                return False, "Account is not managed by this authenticator."
+
+            if self._limiter.is_locked(normalized):
+                self.log.warning(
+                    "Password change blocked for user %s due to repeated failed attempts",
+                    normalized,
+                )
+                return False, "Too many failed attempts. Please try again later."
+
+            effective = self._effective_secret(normalized)
+            if effective is None or not verify_password(current_password, effective):
+                attempts = self._limiter.record_failure(normalized)
+                self.log.warning(
+                    "Invalid current password during password change for user %s (failed attempts: %d)",
+                    normalized,
+                    attempts,
+                )
+                return False, "Current password is incorrect."
+
+            self._limiter.reset(normalized)
+
+            if not new_password:
+                return False, "New password must not be empty."
+            if len(new_password) < self.minimum_password_length:
+                return (
+                    False,
+                    f"New password must be at least {self.minimum_password_length} characters long.",
+                )
+            if new_password != confirm_password:
+                return False, "New password and confirmation do not match."
+            if verify_password(new_password, effective):
+                return False, "New password must be different from your current password."
+
+            new_hash = hash_password(new_password)
+            self._password_store.set_password(normalized, new_hash, env_secret)
+            self.log.info("Password updated for user %s", normalized)
+            return True, "Your password has been updated."
+
+        @override
+        def get_handlers(self, app: Any) -> list[tuple[str, Any]]:
+            handlers = list(super().get_handlers(app))
+            if self._password_store is not None:
+                handlers.append((r"/change-password", ChangePasswordHandler))
+            return handlers
 
         @override
         async def authenticate(
@@ -360,7 +613,7 @@ if _JupyterHubAuthenticator is not None:
                 )
                 return None
 
-            stored = self._normalized_users.get(username)
+            stored = self._effective_secret(username)
             if stored is None:
                 # Equalize response timing to hinder username enumeration.
                 verify_password(password, _dummy_scrypt_hash())

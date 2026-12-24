@@ -123,21 +123,44 @@ def test_cli_hash_password_stdin(
     assert env_authenticator.verify_password("s3cr3t!", hashed)
 
 
-def test_env_authenticator_authenticate_flow(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Exercise EnvAuthenticator.authenticate with minimal jupyterhub/traitlets stubs."""
+def _install_jupyterhub_stubs(monkeypatch: pytest.MonkeyPatch):
+    """Install minimal jupyterhub/traitlets/tornado stubs and reload env_authenticator."""
 
     class _FakeAuthenticator:
         def __init__(self, **kwargs) -> None:
             self.log = logging.getLogger("test.env_authenticator")
+            self.users = {}
+            self.password_db_path = ""
+            self.minimum_password_length = 8
+            self.allowed_failed_logins = 5
+            self.lockout_seconds = 600
             for k, v in kwargs.items():
                 setattr(self, k, v)
 
         def normalize_username(self, username: str) -> str:
             return username.lower()
 
+        def get_handlers(self, app):
+            return [("/login", object)]
+
+    class _FakeBaseHandler:
+        pass
+
+    class _FakeHTTPError(Exception):
+        def __init__(self, status_code: int) -> None:
+            super().__init__(f"HTTP {status_code}")
+            self.status_code = status_code
+
     fake_jh = types.ModuleType("jupyterhub")
     fake_auth = types.ModuleType("jupyterhub.auth")
     fake_auth.Authenticator = _FakeAuthenticator  # type: ignore[attr-defined]
+    fake_handlers = types.ModuleType("jupyterhub.handlers")
+    fake_handlers.BaseHandler = _FakeBaseHandler  # type: ignore[attr-defined]
+    fake_tornado = types.ModuleType("tornado")
+    fake_tornado_web = types.ModuleType("tornado.web")
+    fake_tornado_web.authenticated = lambda fn: fn  # type: ignore[attr-defined]
+    fake_tornado_web.HTTPError = _FakeHTTPError  # type: ignore[attr-defined]
+    fake_tornado.web = fake_tornado_web  # type: ignore[attr-defined]
     fake_traitlets = types.ModuleType("traitlets")
     fake_traitlets.Dict = lambda *a, **kw: {}  # type: ignore[attr-defined]
     fake_traitlets.Integer = lambda default=0, **kw: default  # type: ignore[attr-defined]
@@ -145,9 +168,45 @@ def test_env_authenticator_authenticate_flow(monkeypatch: pytest.MonkeyPatch) ->
 
     monkeypatch.setitem(sys.modules, "jupyterhub", fake_jh)
     monkeypatch.setitem(sys.modules, "jupyterhub.auth", fake_auth)
+    monkeypatch.setitem(sys.modules, "jupyterhub.handlers", fake_handlers)
+    monkeypatch.setitem(sys.modules, "tornado", fake_tornado)
+    monkeypatch.setitem(sys.modules, "tornado.web", fake_tornado_web)
     monkeypatch.setitem(sys.modules, "traitlets", fake_traitlets)
 
-    reloaded = importlib.reload(env_authenticator)
+    return importlib.reload(env_authenticator)
+
+
+def test_password_store_override_and_reconcile(tmp_path: Path) -> None:
+    db_file = tmp_path / "jupyterhub.sqlite"
+    store = env_authenticator.PasswordStore(db_file)
+    seed_v1 = env_authenticator.hash_password("initial-v1", n=1024)
+    seed_v2 = env_authenticator.hash_password("admin-reset-v2", n=1024)
+    user_pw = env_authenticator.hash_password("user-chosen-pw", n=1024)
+
+    assert store.get_override("alice", seed_v1) is None
+
+    store.set_password("alice", user_pw, seed_v1)
+    assert store.get_override("alice", seed_v1) == user_pw
+    # If .env secret changed, get_override ignores stale override
+    assert store.get_override("alice", seed_v2) is None
+
+    # Reconciling with unchanged .env keeps the override
+    assert store.reconcile({"alice": seed_v1}) == []
+    assert store.get_override("alice", seed_v1) == user_pw
+
+    # Reconciling with empty env does NOT wipe overrides
+    assert store.reconcile({}) == []
+    assert store.get_override("alice", seed_v1) == user_pw
+
+    # Reconciling with rotated .env clears the stale override
+    assert store.reconcile({"alice": seed_v2}) == ["alice"]
+    assert store.get_override("alice", seed_v1) is None
+    assert not store.clear_password("alice")
+
+
+def test_env_authenticator_authenticate_flow(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise EnvAuthenticator.authenticate with minimal jupyterhub/traitlets stubs."""
+    reloaded = _install_jupyterhub_stubs(monkeypatch)
     try:
         alice_hash = reloaded.hash_password("good-pass", n=1024)
         auth = reloaded.EnvAuthenticator(
@@ -155,6 +214,9 @@ def test_env_authenticator_authenticate_flow(monkeypatch: pytest.MonkeyPatch) ->
             allowed_failed_logins=2,
             lockout_seconds=600,
         )
+
+        # Password change route is not registered when password_db_path is empty
+        assert [path for path, _ in auth.get_handlers(None)] == ["/login"]
 
         # Valid login normalizes username
         assert (
@@ -182,6 +244,150 @@ def test_env_authenticator_authenticate_flow(monkeypatch: pytest.MonkeyPatch) ->
         importlib.reload(env_authenticator)
 
 
+def test_env_authenticator_self_service_password_change(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """End-to-end password change, persistence across restart, and admin .env reset."""
+    reloaded = _install_jupyterhub_stubs(monkeypatch)
+    db_file = tmp_path / "jupyterhub.sqlite"
+    try:
+        initial_hash = reloaded.hash_password("initial-pass", n=1024)
+        auth = reloaded.EnvAuthenticator(
+            users={"alice": initial_hash},
+            password_db_path=str(db_file),
+            minimum_password_length=8,
+            allowed_failed_logins=3,
+            lockout_seconds=600,
+        )
+
+        assert [path for path, _ in auth.get_handlers(None)] == ["/login", "/change-password"]
+
+        # Validation failures
+        ok, msg = auth.change_password("alice", "wrong-pass", "new-secret-1", "new-secret-1")
+        assert not ok
+        assert "Current password is incorrect" in msg
+
+        ok, msg = auth.change_password("alice", "initial-pass", "short", "short")
+        assert not ok
+        assert "at least 8 characters" in msg
+
+        ok, msg = auth.change_password("alice", "initial-pass", "new-secret-1", "mismatch-1")
+        assert not ok
+        assert "do not match" in msg
+
+        ok, msg = auth.change_password("alice", "initial-pass", "initial-pass", "initial-pass")
+        assert not ok
+        assert "different" in msg
+
+        # Successful change
+        ok, msg = auth.change_password("alice", "initial-pass", "new-secret-1", "new-secret-1")
+        assert ok
+        assert "updated" in msg
+
+        # Old password rejected, new password accepted
+        assert (
+            asyncio.run(auth.authenticate(None, {"username": "alice", "password": "initial-pass"}))
+            is None
+        )
+        assert (
+            asyncio.run(auth.authenticate(None, {"username": "alice", "password": "new-secret-1"}))
+            == "alice"
+        )
+
+        # Simulate container restart with unchanged .env -> user-changed password persists
+        auth_restarted = reloaded.EnvAuthenticator(
+            users={"alice": initial_hash},
+            password_db_path=str(db_file),
+        )
+        assert (
+            asyncio.run(
+                auth_restarted.authenticate(
+                    None, {"username": "alice", "password": "new-secret-1"}
+                )
+            )
+            == "alice"
+        )
+
+        # Simulate admin rotating alice's password in .env -> override cleared on startup
+        admin_reset_hash = reloaded.hash_password("admin-reset-pw", n=1024)
+        auth_after_reset = reloaded.EnvAuthenticator(
+            users={"alice": admin_reset_hash},
+            password_db_path=str(db_file),
+        )
+        assert (
+            asyncio.run(
+                auth_after_reset.authenticate(
+                    None, {"username": "alice", "password": "new-secret-1"}
+                )
+            )
+            is None
+        )
+        assert (
+            asyncio.run(
+                auth_after_reset.authenticate(
+                    None, {"username": "alice", "password": "admin-reset-pw"}
+                )
+            )
+            == "alice"
+        )
+    finally:
+        monkeypatch.undo()
+        importlib.reload(env_authenticator)
+
+
+def test_change_password_handler_get_and_post(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Verify ChangePasswordHandler renders form on GET and processes POST updates."""
+    reloaded = _install_jupyterhub_stubs(monkeypatch)
+    db_file = tmp_path / "jupyterhub.sqlite"
+    try:
+        initial_hash = reloaded.hash_password("initial-pass", n=1024)
+        auth = reloaded.EnvAuthenticator(
+            users={"alice": initial_hash},
+            password_db_path=str(db_file),
+            minimum_password_length=8,
+        )
+
+        rendered: list[tuple[str, dict]] = []
+        finished: list[str] = []
+        post_body = {
+            "current_password": "initial-pass",
+            "new_password": "updated-password-1",
+            "confirm_password": "updated-password-1",
+        }
+
+        handler = reloaded.ChangePasswordHandler()
+        handler.current_user = types.SimpleNamespace(name="alice")
+        handler.authenticator = auth
+
+        async def _render_template(name: str, **kwargs) -> str:
+            rendered.append((name, kwargs))
+            return f"rendered:{name}:{kwargs.get('alert')}"
+
+        handler.render_template = _render_template
+        handler.finish = finished.append
+        handler.get_body_argument = lambda key, default="", strip=False: post_body.get(key, default)
+
+        asyncio.run(handler.get())
+        assert rendered[-1][0] == "change-password.html"
+        assert rendered[-1][1]["user_name"] == "alice"
+        assert rendered[-1][1]["result_message"] is None
+
+        asyncio.run(handler.post())
+        assert rendered[-1][1]["alert"] == "alert-success"
+        assert finished[-1] == "rendered:change-password.html:alert-success"
+        assert (
+            asyncio.run(
+                auth.authenticate(None, {"username": "alice", "password": "updated-password-1"})
+            )
+            == "alice"
+        )
+    finally:
+        monkeypatch.undo()
+        importlib.reload(env_authenticator)
+
+
 def test_jupyterhub_config_executes_cleanly(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -196,22 +402,7 @@ def test_jupyterhub_config_executes_cleanly(
         def __setattr__(self, name: str, value) -> None:
             self[name] = value
 
-    class _FakeAuthenticator:
-        pass
-
-    fake_jh = types.ModuleType("jupyterhub")
-    fake_auth = types.ModuleType("jupyterhub.auth")
-    fake_auth.Authenticator = _FakeAuthenticator  # type: ignore[attr-defined]
-    fake_traitlets = types.ModuleType("traitlets")
-    fake_traitlets.Dict = lambda *a, **kw: {}  # type: ignore[attr-defined]
-    fake_traitlets.Integer = lambda default=0, **kw: default  # type: ignore[attr-defined]
-    fake_traitlets.Unicode = lambda default="", **kw: default  # type: ignore[attr-defined]
-
-    monkeypatch.setitem(sys.modules, "jupyterhub", fake_jh)
-    monkeypatch.setitem(sys.modules, "jupyterhub.auth", fake_auth)
-    monkeypatch.setitem(sys.modules, "traitlets", fake_traitlets)
-
-    reloaded = importlib.reload(env_authenticator)
+    reloaded = _install_jupyterhub_stubs(monkeypatch)
     appdata = tmp_path / "appdata"
     dbdata = tmp_path / "dbdata"
     pw_hash = reloaded.hash_password("pw", n=1024)
@@ -241,7 +432,10 @@ def test_jupyterhub_config_executes_cleanly(
     assert cfg.JupyterHub.db_url == f"sqlite:///{dbdata}/jupyterhub.sqlite"
     assert cfg.JupyterHub.cookie_secret_file == str(appdata / "jupyterhub_cookie_secret")
     assert cfg.JupyterHub.token_signing_keys_dir == str(appdata / "jupyterhub_token_keys")
+    assert cfg.JupyterHub.template_paths == [str(SRC_DIR / "templates")]
     assert cfg.JupyterHub.cleanup_servers is False
+    assert cfg.EnvAuthenticator.password_db_path == str(dbdata / "jupyterhub.sqlite")
+    assert cfg.EnvAuthenticator.minimum_password_length == 8
     assert cfg.Authenticator.allow_all is False
     assert cfg.Authenticator.allowed_users == {"jfroot", "alice"}
     assert cfg.Authenticator.admin_users == {"jfroot"}

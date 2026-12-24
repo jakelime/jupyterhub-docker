@@ -12,5 +12,6 @@ RUN pip install --no-cache-dir -r /srv/jupyterhub/requirements.txt --index-url $
 
 COPY env_authenticator.py /srv/jupyterhub/env_authenticator.py
 COPY jupyterhub_config.py /srv/jupyterhub/jupyterhub_config.py
+COPY templates /srv/jupyterhub/templates
 
 CMD ["jupyterhub", "-f", "/srv/jupyterhub/jupyterhub_config.py"]

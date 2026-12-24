@@ -64,9 +64,27 @@ c.JupyterHub.hub_ip = "0.0.0.0"
 c.JupyterHub.hub_port = JUPYTERHUB_PORT
 c.JupyterHub.hub_connect_ip = os.getenv("JUPYTERHUB_HUB_CONNECT_IP", "jupyterhub")
 
-# --- Authentication (Declarative .env / file-backed) ---
+# --- Data & Secret Persistence ---
+# SQLite lives on dbdata/jupyterhub (mounted at /dbdata) so backup tooling quiesces it.
+dbdata_dir = Path(os.getenv("DBDATA", "/dbdata"))
+dbdata_dir.mkdir(parents=True, exist_ok=True)
+sqlite_path = dbdata_dir / "jupyterhub.sqlite"
+c.JupyterHub.db_url = f"sqlite:///{sqlite_path}"
+
+# Persist cookie secret and JupyterHub 6.3 OIDC token-signing keys across container recreates.
+appdata_dir = Path(os.getenv("APPDATA", "/appdata"))
+appdata_dir.mkdir(parents=True, exist_ok=True)
+c.JupyterHub.cookie_secret_file = str(appdata_dir / "jupyterhub_cookie_secret")
+c.JupyterHub.token_signing_keys_dir = str(appdata_dir / "jupyterhub_token_keys")
+
+# --- Authentication (Declarative .env / file-backed + SQLite self-service password change) ---
 c.JupyterHub.authenticator_class = EnvAuthenticator
+c.JupyterHub.template_paths = [str(Path(_CONFIG_DIR) / "templates")]
 c.EnvAuthenticator.users = USERS
+c.EnvAuthenticator.password_db_path = str(sqlite_path)
+c.EnvAuthenticator.minimum_password_length = int(
+    os.getenv("JUPYTERHUB_MIN_PASSWORD_LENGTH", "8")
+)
 c.EnvAuthenticator.allowed_failed_logins = int(
     os.getenv("JUPYTERHUB_ALLOWED_FAILED_LOGINS", "5")
 )
@@ -98,18 +116,6 @@ c.DockerSpawner.extra_host_config = {
 notebook_dir = os.getenv("NOTEBOOK_DIR") or "/home/jovyan/work"
 c.DockerSpawner.notebook_dir = notebook_dir
 c.DockerSpawner.volumes = {"jupyterhub-user-{username}": notebook_dir}
-
-# --- Data & Secret Persistence ---
-# SQLite lives on dbdata/jupyterhub (mounted at /dbdata) so backup tooling quiesces it.
-dbdata_dir = Path(os.getenv("DBDATA", "/dbdata"))
-dbdata_dir.mkdir(parents=True, exist_ok=True)
-c.JupyterHub.db_url = f"sqlite:///{dbdata_dir}/jupyterhub.sqlite"
-
-# Persist cookie secret and JupyterHub 6.3 OIDC token-signing keys across container recreates.
-appdata_dir = Path(os.getenv("APPDATA", "/appdata"))
-appdata_dir.mkdir(parents=True, exist_ok=True)
-c.JupyterHub.cookie_secret_file = str(appdata_dir / "jupyterhub_cookie_secret")
-c.JupyterHub.token_signing_keys_dir = str(appdata_dir / "jupyterhub_token_keys")
 
 # --- Resource Management & Idle Culling ---
 c.JupyterHub.shutdown_on_logout = True
