@@ -13,6 +13,7 @@ Format (no ``$`` characters, safe for Docker Compose and ``.env`` files)::
 """
 
 import argparse
+import asyncio
 import functools
 import getpass
 import hashlib
@@ -20,17 +21,24 @@ import hmac
 import json
 import re
 import secrets
+import smtplib
 import sqlite3
+import ssl
+import string
 import sys
 import time
 from collections.abc import Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from email.message import EmailMessage
 from pathlib import Path
 from typing import Any, Final, Self, override
+from urllib import request
+from urllib.error import URLError
 
 type UserSecretMap = dict[str, str]
+type UserEmailMap = dict[str, str]
 
 SCRYPT_PREFIX: Final = "scrypt:"
 SCRYPT_DEFAULT_N: Final = 16384
@@ -38,10 +46,18 @@ SCRYPT_DEFAULT_R: Final = 8
 SCRYPT_DEFAULT_P: Final = 1
 SCRYPT_DKLEN: Final = 32
 SCRYPT_SALT_BYTES: Final = 16
+PASSWORD_RESET_CODE_DIGITS: Final = 8
+PASSWORD_RESET_TOKEN_BYTES: Final = 32
+PASSWORD_RESET_REQUEST_ID_BYTES: Final = 18
 
 # Strict username format compatible with JupyterHub 6 and DockerSpawner volume names.
 USERNAME_PATTERN: Final = r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$"
 _USERNAME_RE: Final = re.compile(USERNAME_PATTERN)
+EMAIL_PATTERN: Final = (
+    r"^[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+"
+    r"(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*@stengg\.com$"
+)
+_EMAIL_RE: Final = re.compile(EMAIL_PATTERN)
 
 
 def _scrypt_maxmem(n: int, r: int) -> int:
@@ -112,6 +128,29 @@ def normalize_username_value(username: str) -> str:
     return username.strip().lower()
 
 
+def normalize_email(email: str) -> str:
+    """Normalize a provisioned or self-registered account email."""
+    return email.strip().lower()
+
+
+def validate_email(email: str) -> bool:
+    """Allow valid email addresses only when their domain is exactly stengg.com."""
+    normalized = normalize_email(email)
+    return len(normalized) <= 254 and _EMAIL_RE.fullmatch(normalized) is not None
+
+
+def generate_random_password(length: int = 22) -> str:
+    """Generate an alphanumeric password that starts with an ASCII letter."""
+    if length < 1:
+        raise ValueError("Password length must be at least 1.")
+    alphabet = string.ascii_letters + string.digits
+    if length == 1:
+        return secrets.choice(string.ascii_letters)
+    return secrets.choice(string.ascii_letters) + "".join(
+        secrets.choice(alphabet) for _ in range(length - 1)
+    )
+
+
 def is_hashed_password(stored: str) -> bool:
     """Return True if ``stored`` uses the ``scrypt:`` hash format."""
     return stored.startswith(SCRYPT_PREFIX)
@@ -173,16 +212,77 @@ def _validate_and_store_user(users: UserSecretMap, raw_user: str, secret: str) -
     users[username] = secret
 
 
-def _parse_users_json(parsed: object, *, source: str) -> UserSecretMap:
+def _parse_users_json(
+    parsed: object, *, source: str
+) -> tuple[UserSecretMap, UserEmailMap]:
     if not isinstance(parsed, dict):
         raise TypeError(f"{source} must be a JSON object mapping user -> secret")
 
     users: UserSecretMap = {}
-    for raw_user, secret in parsed.items():
-        if not isinstance(raw_user, str) or not isinstance(secret, str):
-            raise TypeError(f"{source} keys and values must be strings")
+    emails: UserEmailMap = {}
+    for raw_user, value in parsed.items():
+        if not isinstance(raw_user, str):
+            raise TypeError(f"{source} usernames must be strings")
+
+        if isinstance(value, str):
+            secret = value
+            email = ""
+        elif isinstance(value, dict):
+            secret = value.get("password_hash", value.get("password", ""))
+            email = value.get("email", "")
+            if not isinstance(secret, str) or not isinstance(email, str):
+                raise TypeError(
+                    f"{source} account values must use string 'password_hash' and 'email' fields"
+                )
+        else:
+            raise TypeError(
+                f"{source} values must be password strings or objects containing "
+                "'password_hash' and 'email'"
+            )
+
         _validate_and_store_user(users, raw_user, secret)
-    return users
+        username = normalize_username_value(raw_user)
+        if email:
+            normalized_email = normalize_email(email)
+            if not validate_email(normalized_email):
+                raise ValueError(
+                    f"Invalid email {email!r} for user {username!r}; "
+                    "only @stengg.com addresses are allowed"
+                )
+            emails[username] = normalized_email
+
+    return users, emails
+
+
+def parse_user_emails_env(raw: str) -> UserEmailMap:
+    """Parse comma/newline ``JUPYTERHUB_USER_EMAILS`` entries."""
+    emails: UserEmailMap = {}
+    for entry in re.split(r"[,\n]+", (raw or "").strip()):
+        item = entry.strip()
+        if not item:
+            continue
+        raw_user, sep, raw_email = item.partition(":")
+        if not sep:
+            raise ValueError(
+                f"Invalid JUPYTERHUB_USER_EMAILS entry {item!r}; "
+                "expected 'username:user@stengg.com'"
+            )
+        username = normalize_username_value(raw_user)
+        if not validate_username_format(username):
+            raise ValueError(
+                f"Invalid JUPYTERHUB_USER_EMAILS username {raw_user!r}; "
+                f"must match {USERNAME_PATTERN}"
+            )
+        email = normalize_email(raw_email)
+        if not validate_email(email):
+            raise ValueError(
+                f"Invalid email {raw_email!r} for user {username!r}; "
+                "only @stengg.com addresses are allowed"
+            )
+        if username in emails:
+            raise ValueError(f"Duplicate email entry for username {username!r}")
+        emails[username] = email
+    return emails
 
 
 def parse_users_env(raw: str) -> UserSecretMap:
@@ -192,7 +292,10 @@ def parse_users_env(raw: str) -> UserSecretMap:
         return {}
 
     if text.startswith("{"):
-        return _parse_users_json(json.loads(text), source="JUPYTERHUB_USERS JSON")
+        users, _ = _parse_users_json(
+            json.loads(text), source="JUPYTERHUB_USERS JSON"
+        )
+        return users
 
     users: UserSecretMap = {}
     for entry in re.split(r"[,\n]+", text):
@@ -220,13 +323,63 @@ def load_users(raw_env: str = "", users_file: str | Path | None = None) -> UserS
         path = Path(users_file)
         if not path.is_file():
             raise FileNotFoundError(f"JUPYTERHUB_USERS_FILE not found: {path}")
-        file_users = _parse_users_json(
+        file_users, _ = _parse_users_json(
             json.loads(path.read_text(encoding="utf-8")),
             source=f"JUPYTERHUB_USERS_FILE {path}",
         )
         users |= file_users
 
     return users
+
+
+def load_user_emails(
+    raw_env: str = "",
+    users_file: str | Path | None = None,
+    users_env: str = "",
+) -> UserEmailMap:
+    """Load provisioned account emails from env or the JSON user-definition file."""
+    emails: UserEmailMap = {}
+    text = users_env.strip()
+    if text.startswith("{"):
+        _, emails = _parse_users_json(
+            json.loads(text), source="JUPYTERHUB_USERS JSON"
+        )
+    emails |= parse_user_emails_env(raw_env)
+    if users_file:
+        path = Path(users_file)
+        if not path.is_file():
+            raise FileNotFoundError(f"JUPYTERHUB_USERS_FILE not found: {path}")
+        _, file_emails = _parse_users_json(
+            json.loads(path.read_text(encoding="utf-8")),
+            source=f"JUPYTERHUB_USERS_FILE {path}",
+        )
+        emails |= file_emails
+    return emails
+
+
+def validate_provisioned_emails(
+    users: Mapping[str, str], emails: Mapping[str, str]
+) -> None:
+    """Require every provisioned user to have one valid, unique email address."""
+    missing = sorted(set(users) - set(emails))
+    if missing:
+        raise ValueError(
+            "Every JUPYTERHUB user must have an @stengg.com email. "
+            f"Missing email for: {', '.join(missing)}"
+        )
+    seen: dict[str, str] = {}
+    for username in users:
+        email = normalize_email(emails[username])
+        if not validate_email(email):
+            raise ValueError(
+                f"Invalid email {email!r} for {username!r}; "
+                "only @stengg.com addresses are allowed"
+            )
+        previous = seen.setdefault(email, username)
+        if previous != username:
+            raise ValueError(
+                f"Duplicate email {email!r} configured for {previous!r} and {username!r}"
+            )
 
 
 def parse_admin_users(raw: str) -> set[str]:
@@ -292,6 +445,128 @@ def _seed_digest(env_secret: str) -> str:
     return hashlib.sha256(env_secret.encode("utf-8")).hexdigest()
 
 
+def _secret_digest(secret: str) -> str:
+    return hashlib.sha256(secret.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class Account:
+    username: str
+    email: str
+    password_hash: str
+    source: str
+
+
+@dataclass(frozen=True, slots=True)
+class PasswordResetRequest:
+    request_id: str
+    username: str
+    email: str
+    token: str
+    code: str
+    expires_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class PasswordResetMessage:
+    username: str
+    email: str
+    code: str
+    reset_url: str
+    expires_at: datetime
+
+
+class PasswordResetThrottledError(Exception):
+    """Raised when another reset request was issued too recently."""
+
+
+@dataclass(frozen=True, slots=True)
+class SmtpResetDelivery:
+    host: str
+    port: int = 587
+    username: str = ""
+    password: str = ""
+    sender: str = "jupyterhub@stengg.com"
+    use_ssl: bool = False
+    use_tls: bool = True
+    timeout: float = 15.0
+
+    def send(self, message: PasswordResetMessage) -> None:
+        email = EmailMessage()
+        email["From"] = self.sender
+        email["To"] = message.email
+        email["Subject"] = "JupyterHub password reset"
+        email.set_content(
+            "\n".join(
+                (
+                    f"Hello {message.username},",
+                    "",
+                    "A JupyterHub password reset was requested for your account.",
+                    "",
+                    f"One-time code: {message.code}",
+                    f"Reset URL: {message.reset_url}",
+                    f"Expires: {message.expires_at.astimezone(UTC).isoformat()}",
+                    "",
+                    "The one-time code is valid for two hours and can be used once.",
+                    "If you did not request this reset, ignore this message.",
+                )
+            )
+        )
+
+        if self.use_ssl:
+            smtp: smtplib.SMTP = smtplib.SMTP_SSL(
+                self.host, self.port, timeout=self.timeout
+            )
+        else:
+            smtp = smtplib.SMTP(self.host, self.port, timeout=self.timeout)
+        with smtp:
+            if self.use_tls and not self.use_ssl:
+                smtp.starttls(context=ssl.create_default_context())
+            if self.username:
+                smtp.login(self.username, self.password)
+            smtp.send_message(email)
+
+
+@dataclass(frozen=True, slots=True)
+class ApiResetDelivery:
+    """Future-ready HTTPS JSON password-reset delivery."""
+
+    url: str
+    token: str = ""
+    timeout: float = 15.0
+
+    def send(self, message: PasswordResetMessage) -> None:
+        payload = json.dumps(
+            {
+                "schema_version": 1,
+                "event": "jupyterhub.password_reset.requested",
+                "recipient": {
+                    "username": message.username,
+                    "email": message.email,
+                },
+                "reset": {
+                    "otp": message.code,
+                    "reset_url": message.reset_url,
+                    "expires_at": message.expires_at.astimezone(UTC).isoformat(),
+                },
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Idempotency-Key": _secret_digest(
+                f"{message.email}:{message.code}:{message.expires_at.isoformat()}"
+            ),
+            "User-Agent": "jupyterhub-env-authenticator/1",
+        }
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        req = request.Request(self.url, data=payload, headers=headers, method="POST")
+        with request.urlopen(req, timeout=self.timeout) as response:
+            if not 200 <= response.status < 300:
+                raise OSError(f"Password reset API returned HTTP {response.status}")
+
+
 class PasswordStore:
     """SQLite-backed store for self-service password overrides.
 
@@ -304,6 +579,8 @@ class PasswordStore:
     """
 
     TABLE_NAME: Final = "env_auth_passwords"
+    ACCOUNTS_TABLE_NAME: Final = "env_auth_accounts"
+    RESETS_TABLE_NAME: Final = "env_auth_password_resets"
 
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
@@ -322,6 +599,33 @@ class PasswordStore:
                     password_hash TEXT NOT NULL,
                     env_seed_digest TEXT NOT NULL,
                     updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS {self.ACCOUNTS_TABLE_NAME} (
+                    username TEXT PRIMARY KEY,
+                    email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                    password_hash TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS {self.RESETS_TABLE_NAME} (
+                    request_id TEXT PRIMARY KEY,
+                    username TEXT NOT NULL,
+                    email TEXT NOT NULL,
+                    token_digest TEXT NOT NULL,
+                    code_digest TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    expires_at REAL NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    max_attempts INTEGER NOT NULL DEFAULT 5,
+                    consumed_at TEXT
                 )
                 """
             )
@@ -358,6 +662,246 @@ class PasswordStore:
                 (username, password_hash, digest, now_iso),
             )
 
+    def get_managed_account(self, username: str) -> Account | None:
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                f"""
+                SELECT username, email, password_hash
+                FROM {self.ACCOUNTS_TABLE_NAME}
+                WHERE username = ?
+                """,
+                (username,),
+            ).fetchone()
+        if row is None:
+            return None
+        return Account(
+            username=str(row[0]),
+            email=str(row[1]),
+            password_hash=str(row[2]),
+            source="managed",
+        )
+
+    def get_managed_account_by_email(self, email: str) -> Account | None:
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                f"""
+                SELECT username, email, password_hash
+                FROM {self.ACCOUNTS_TABLE_NAME}
+                WHERE email = ? COLLATE NOCASE
+                """,
+                (normalize_email(email),),
+            ).fetchone()
+        if row is None:
+            return None
+        return Account(
+            username=str(row[0]),
+            email=str(row[1]),
+            password_hash=str(row[2]),
+            source="managed",
+        )
+
+    def create_managed_account(
+        self, username: str, email: str, password_hash: str
+    ) -> Account:
+        now_iso = datetime.now(UTC).isoformat()
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                f"""
+                INSERT INTO {self.ACCOUNTS_TABLE_NAME}
+                    (username, email, password_hash, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (username, email, password_hash, now_iso, now_iso),
+            )
+        return Account(
+            username=username,
+            email=email,
+            password_hash=password_hash,
+            source="managed",
+        )
+
+    def update_managed_password(self, username: str, password_hash: str) -> bool:
+        now_iso = datetime.now(UTC).isoformat()
+        with closing(self._connect()) as conn, conn:
+            cursor = conn.execute(
+                f"""
+                UPDATE {self.ACCOUNTS_TABLE_NAME}
+                SET password_hash = ?, updated_at = ?
+                WHERE username = ?
+                """,
+                (password_hash, now_iso, username),
+            )
+            return cursor.rowcount > 0
+
+    def list_managed_accounts(self) -> list[Account]:
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                f"""
+                SELECT username, email, password_hash
+                FROM {self.ACCOUNTS_TABLE_NAME}
+                ORDER BY username
+                """
+            ).fetchall()
+        return [
+            Account(
+                username=str(username),
+                email=str(email),
+                password_hash=str(password_hash),
+                source="managed",
+            )
+            for username, email, password_hash in rows
+        ]
+
+    def create_reset(
+        self,
+        username: str,
+        email: str,
+        *,
+        lifetime_seconds: int,
+        max_attempts: int,
+        cooldown_seconds: int = 0,
+    ) -> PasswordResetRequest:
+        request_id = secrets.token_urlsafe(PASSWORD_RESET_REQUEST_ID_BYTES)
+        token = secrets.token_urlsafe(PASSWORD_RESET_TOKEN_BYTES)
+        code = f"{secrets.randbelow(10**PASSWORD_RESET_CODE_DIGITS):0{PASSWORD_RESET_CODE_DIGITS}d}"
+        now = time.time()
+        expires_at = datetime.fromtimestamp(now + lifetime_seconds, UTC)
+        with closing(self._connect()) as conn, conn:
+            if cooldown_seconds > 0:
+                recent = conn.execute(
+                    f"""
+                    SELECT created_at
+                    FROM {self.RESETS_TABLE_NAME}
+                    WHERE username = ? AND consumed_at IS NULL
+                    ORDER BY created_at DESC
+                    LIMIT 1
+                    """,
+                    (username,),
+                ).fetchone()
+                if recent is not None:
+                    issued_at = datetime.fromisoformat(str(recent[0])).timestamp()
+                    if now - issued_at < cooldown_seconds:
+                        raise PasswordResetThrottledError(
+                            f"Reset request issued for {username!r} too recently"
+                        )
+            conn.execute(
+                f"""
+                UPDATE {self.RESETS_TABLE_NAME}
+                SET consumed_at = ?
+                WHERE username = ? AND consumed_at IS NULL
+                """,
+                (datetime.now(UTC).isoformat(), username),
+            )
+            conn.execute(
+                f"""
+                INSERT INTO {self.RESETS_TABLE_NAME}
+                    (
+                        request_id, username, email, token_digest, code_digest,
+                        created_at, expires_at, max_attempts
+                    )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    request_id,
+                    username,
+                    email,
+                    _secret_digest(token),
+                    _secret_digest(code),
+                    datetime.now(UTC).isoformat(),
+                    now + lifetime_seconds,
+                    max_attempts,
+                ),
+            )
+        return PasswordResetRequest(
+            request_id=request_id,
+            username=username,
+            email=email,
+            token=token,
+            code=code,
+            expires_at=expires_at,
+        )
+
+    def verify_reset_url(self, request_id: str, token: str) -> str | None:
+        return self._verify_reset(
+            "request_id = ?",
+            request_id,
+            secret=token,
+            secret_column="token_digest",
+        )
+
+    def verify_reset_code(self, email: str, code: str) -> tuple[str, str] | None:
+        username = self._verify_reset(
+            "email = ? COLLATE NOCASE AND consumed_at IS NULL",
+            normalize_email(email),
+            secret=code,
+            secret_column="code_digest",
+        )
+        if username is None:
+            return None
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                f"""
+                SELECT request_id
+                FROM {self.RESETS_TABLE_NAME}
+                WHERE username = ? AND consumed_at IS NULL
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (username,),
+            ).fetchone()
+        return (username, str(row[0])) if row else None
+
+    def _verify_reset(
+        self,
+        where_clause: str,
+        lookup: str,
+        *,
+        secret: str,
+        secret_column: str,
+    ) -> str | None:
+        now = time.time()
+        with closing(self._connect()) as conn, conn:
+            row = conn.execute(
+                f"""
+                SELECT username, {secret_column}, attempts, max_attempts, expires_at
+                FROM {self.RESETS_TABLE_NAME}
+                WHERE {where_clause} AND consumed_at IS NULL
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (lookup,),
+            ).fetchone()
+            if row is None:
+                return None
+            username, stored_digest, attempts, max_attempts, expires_at = row
+            if expires_at <= now:
+                return None
+            if attempts >= max_attempts:
+                return None
+            if not hmac.compare_digest(str(stored_digest), _secret_digest(secret)):
+                conn.execute(
+                    f"""
+                    UPDATE {self.RESETS_TABLE_NAME}
+                    SET attempts = attempts + 1
+                    WHERE {where_clause} AND consumed_at IS NULL
+                    """,
+                    (lookup,),
+                )
+                return None
+            return str(username)
+
+    def consume_reset(self, request_id: str) -> bool:
+        with closing(self._connect()) as conn, conn:
+            cursor = conn.execute(
+                f"""
+                UPDATE {self.RESETS_TABLE_NAME}
+                SET consumed_at = ?
+                WHERE request_id = ? AND consumed_at IS NULL
+                """,
+                (datetime.now(UTC).isoformat(), request_id),
+            )
+            return cursor.rowcount > 0
+
     def clear_password(self, username: str) -> bool:
         """Delete a stored password override for ``username``; return True if a row existed."""
         with closing(self._connect()) as conn, conn:
@@ -393,6 +937,7 @@ try:
     from jupyterhub.auth import Authenticator as _JupyterHubAuthenticator
     from jupyterhub.handlers import BaseHandler as _JupyterHubBaseHandler
     from tornado import web as _tornado_web
+    from traitlets import Bool as _TraitletBool
     from traitlets import Dict as _TraitletDict
     from traitlets import Integer as _TraitletInteger
     from traitlets import Unicode as _TraitletUnicode
@@ -450,6 +995,199 @@ if (
             )
             self.finish(html)
 
+    class SignUpHandler(_JupyterHubBaseHandler):
+        """Create a SQLite-managed account with a company email address."""
+
+        async def get(self) -> None:
+            if not self.authenticator.enable_signup:
+                raise _tornado_web.HTTPError(404)
+            html = await self.render_template(
+                "signup.html",
+                min_password_length=self.authenticator.minimum_password_length,
+                result_message=None,
+                alert=None,
+            )
+            self.finish(html)
+
+        async def post(self) -> None:
+            if not self.authenticator.enable_signup:
+                raise _tornado_web.HTTPError(404)
+
+            username = self.get_body_argument("username", "", strip=True)
+            email = self.get_body_argument("email", "", strip=True)
+            password = self.get_body_argument("password", "", strip=False)
+            confirmation = self.get_body_argument("confirmation", "", strip=False)
+            ok, message = self.authenticator.create_account(
+                username, email, password, confirmation
+            )
+            html = await self.render_template(
+                "signup.html",
+                min_password_length=self.authenticator.minimum_password_length,
+                result_message=message,
+                alert="alert-success" if ok else "alert-danger",
+            )
+            self.finish(html)
+
+    class AdminResetPasswordHandler(_JupyterHubBaseHandler):
+        """Admin-only reset of another user's password to a random value."""
+
+        @_tornado_web.authenticated
+        async def get(self) -> None:
+            user = self.current_user
+            if user is None or not user.admin:
+                raise _tornado_web.HTTPError(403)
+            html = await self.render_template(
+                "admin-reset-password.html",
+                accounts=self.authenticator.list_accounts(),
+                generated_password=None,
+                reset_username=None,
+                result_message=None,
+                alert=None,
+            )
+            self.finish(html)
+
+        @_tornado_web.authenticated
+        async def post(self) -> None:
+            user = self.current_user
+            if user is None or not user.admin:
+                raise _tornado_web.HTTPError(403)
+            username = self.get_body_argument("username", "", strip=True)
+            ok, message, generated_password = self.authenticator.admin_reset_password(
+                username
+            )
+            html = await self.render_template(
+                "admin-reset-password.html",
+                accounts=self.authenticator.list_accounts(),
+                generated_password=generated_password,
+                reset_username=username if ok else None,
+                result_message=message,
+                alert="alert-success" if ok else "alert-danger",
+            )
+            self.finish(html)
+
+    class AdminUserEmailsHandler(_JupyterHubBaseHandler):
+        """Admin-only JSON email lookup for the JupyterHub React admin UI."""
+
+        @_tornado_web.authenticated
+        async def get(self) -> None:
+            user = self.current_user
+            if user is None or not user.admin:
+                raise _tornado_web.HTTPError(403)
+
+            emails = {
+                account.username: account.email
+                for account in self.authenticator.list_accounts()
+            }
+            self.set_header("Content-Type", "application/json")
+            self.write(json.dumps({"emails": emails}, separators=(",", ":")))
+
+    class ForgotPasswordHandler(_JupyterHubBaseHandler):
+        """Request an email/SMS-style reset code through configured delivery."""
+
+        async def get(self) -> None:
+            html = await self.render_template(
+                "forgot-password.html",
+                reset_result=None,
+            )
+            self.finish(html)
+
+        async def post(self) -> None:
+            email = self.get_body_argument("email", "", strip=True)
+            reset_base_url = self.authenticator.reset_base_url(
+                fallback=(
+                    f"{self.request.protocol}://{self.request.host}"
+                    f"{self.hub.base_url.rstrip('/')}"
+                )
+            )
+            await asyncio.to_thread(
+                self.authenticator.request_password_reset, email, reset_base_url
+            )
+            html = await self.render_template(
+                "forgot-password.html",
+                reset_result=(
+                    "If an account exists for that email, a one-time reset code "
+                    "and reset URL were sent. The reset remains valid for two hours."
+                ),
+            )
+            self.finish(html)
+
+    class ResetPasswordHandler(_JupyterHubBaseHandler):
+        """Complete a reset with either a URL token or a manual 8-digit code."""
+
+        async def get(
+            self, request_id: str | None = None, reset_token: str | None = None
+        ) -> None:
+            if request_id and reset_token:
+                username = self.authenticator.verify_reset_url(
+                    request_id, reset_token
+                )
+                if username is None:
+                    raise _tornado_web.HTTPError(
+                        400, reason="Password reset link is invalid or expired."
+                    )
+                mode = "url"
+            else:
+                username = ""
+                mode = "code"
+
+            html = await self.render_template(
+                "reset-password.html",
+                mode=mode,
+                username=username,
+                post_url=self.request.path,
+                request_id=request_id or "",
+                reset_token=reset_token or "",
+                min_password_length=self.authenticator.minimum_password_length,
+                result_message=None,
+                alert=None,
+            )
+            self.finish(html)
+
+        async def post(
+            self, request_id: str | None = None, reset_token: str | None = None
+        ) -> None:
+            new_password = self.get_body_argument("new_password", "", strip=False)
+            confirmation = self.get_body_argument("confirmation", "", strip=False)
+
+            if request_id and reset_token:
+                username = self.authenticator.verify_reset_url(
+                    request_id, reset_token
+                )
+                active_request_id = request_id if username else ""
+                mode = "url"
+            else:
+                email = self.get_body_argument("email", "", strip=True)
+                code = self.get_body_argument("code", "", strip=True)
+                verified = self.authenticator.verify_reset_code(email, code)
+                username, active_request_id = verified or ("", "")
+                mode = "code"
+
+            if not username or not active_request_id:
+                ok, message = (
+                    False,
+                    "The one-time code or reset link is invalid, expired, or already used.",
+                )
+            else:
+                ok, message = self.authenticator.complete_password_reset(
+                    username,
+                    active_request_id,
+                    new_password,
+                    confirmation,
+                )
+
+            html = await self.render_template(
+                "reset-password.html",
+                mode=mode,
+                username=username,
+                post_url=self.request.path,
+                request_id=request_id or "",
+                reset_token=reset_token or "",
+                min_password_length=self.authenticator.minimum_password_length,
+                result_message=message,
+                alert="alert-success" if ok else "alert-danger",
+            )
+            self.finish(html)
+
     class EnvAuthenticator(_JupyterHubAuthenticator):
         """JupyterHub Authenticator backed by declarative username -> secret mapping
         with optional SQLite-persisted self-service password changes.
@@ -463,6 +1201,13 @@ if (
                 "Mapping of username -> scrypt password hash (or plaintext password). "
                 "Generate hashes with `uv run python src-jupyterhub/env_authenticator.py hash-password`."
             ),
+        )
+
+        user_emails = _TraitletDict(
+            key_trait=_TraitletUnicode(),
+            value_trait=_TraitletUnicode(),
+            config=True,
+            help="Mapping of provisioned username -> @stengg.com email address.",
         )
 
         password_db_path = _TraitletUnicode(
@@ -480,6 +1225,51 @@ if (
             config=True,
             help="Minimum length enforced when a user sets a new password.",
         )
+
+        enable_signup = _TraitletBool(
+            False,
+            config=True,
+            help="Allow unapproved self-registration with a unique @stengg.com email.",
+        )
+
+        password_reset_delivery = _TraitletUnicode(
+            "disabled",
+            config=True,
+            help="Password reset delivery mode: smtp, api, or disabled.",
+        )
+
+        password_reset_public_url = _TraitletUnicode(
+            "",
+            config=True,
+            help="Public JupyterHub URL, used to generate password reset links.",
+        )
+
+        password_reset_lifetime_seconds = _TraitletInteger(
+            7200,
+            config=True,
+            help="Validity period for reset links and 8-digit one-time codes.",
+        )
+
+        password_reset_max_attempts = _TraitletInteger(
+            5,
+            config=True,
+            help="Maximum failed attempts per reset request.",
+        )
+        password_reset_request_cooldown_seconds = _TraitletInteger(
+            60,
+            config=True,
+            help="Minimum seconds between reset requests for the same account.",
+        )
+
+        smtp_host = _TraitletUnicode("", config=True)
+        smtp_port = _TraitletInteger(587, config=True)
+        smtp_username = _TraitletUnicode("", config=True)
+        smtp_password = _TraitletUnicode("", config=True)
+        smtp_sender = _TraitletUnicode("jupyterhub@stengg.com", config=True)
+        smtp_use_ssl = _TraitletBool(False, config=True)
+        smtp_use_tls = _TraitletBool(True, config=True)
+        reset_api_url = _TraitletUnicode("", config=True)
+        reset_api_token = _TraitletUnicode("", config=True)
 
         allowed_failed_logins = _TraitletInteger(
             5,
@@ -499,6 +1289,13 @@ if (
                 self.normalize_username(user.strip()): secret
                 for user, secret in self.users.items()
             }
+            self._normalized_emails: UserEmailMap = {
+                self.normalize_username(user.strip()): normalize_email(email)
+                for user, email in self.user_emails.items()
+            }
+            validate_provisioned_emails(
+                self._normalized_users, self._normalized_emails
+            )
             self._limiter = LoginRateLimiter(
                 max_failures=self.allowed_failed_logins,
                 lockout_seconds=self.lockout_seconds,
@@ -527,15 +1324,169 @@ if (
                     ", ".join(plaintext_users),
                 )
 
+            match self.password_reset_delivery.strip().lower():
+                case "smtp":
+                    if not self.smtp_host:
+                        raise ValueError(
+                            "password_reset_delivery='smtp' requires a configured smtp_host"
+                        )
+                    self._reset_delivery: SmtpResetDelivery | ApiResetDelivery | None = (
+                        SmtpResetDelivery(
+                            host=self.smtp_host,
+                            port=self.smtp_port,
+                            username=self.smtp_username,
+                            password=self.smtp_password,
+                            sender=self.smtp_sender,
+                            use_ssl=self.smtp_use_ssl,
+                            use_tls=self.smtp_use_tls,
+                        )
+                    )
+                case "api":
+                    if not self.reset_api_url:
+                        raise ValueError(
+                            "password_reset_delivery='api' requires a configured reset_api_url"
+                        )
+                    self._reset_delivery = ApiResetDelivery(
+                        url=self.reset_api_url,
+                        token=self.reset_api_token,
+                    )
+                case "disabled" | "":
+                    self._reset_delivery = None
+                case other:
+                    raise ValueError(
+                        f"Unsupported password_reset_delivery {other!r}; "
+                        "expected smtp, api, or disabled"
+                    )
+
         def _effective_secret(self, username: str) -> str | None:
             env_secret = self._normalized_users.get(username)
-            if env_secret is None:
-                return None
+            if env_secret is not None:
+                if self._password_store is not None:
+                    override_hash = self._password_store.get_override(
+                        username, env_secret
+                    )
+                    if override_hash is not None:
+                        return override_hash
+                return env_secret
             if self._password_store is not None:
-                override_hash = self._password_store.get_override(username, env_secret)
-                if override_hash is not None:
-                    return override_hash
-            return env_secret
+                account = self._password_store.get_managed_account(username)
+                return account.password_hash if account else None
+            return None
+
+        def get_account(self, username: str) -> Account | None:
+            normalized = self.normalize_username(username.strip())
+            env_secret = self._normalized_users.get(normalized)
+            if env_secret is not None:
+                return Account(
+                    username=normalized,
+                    email=self._normalized_emails[normalized],
+                    password_hash=self._effective_secret(normalized) or env_secret,
+                    source="environment",
+                )
+            if self._password_store is not None:
+                return self._password_store.get_managed_account(normalized)
+            return None
+
+        def get_account_by_email(self, email: str) -> Account | None:
+            normalized_email = normalize_email(email)
+            for username, configured_email in self._normalized_emails.items():
+                if hmac.compare_digest(configured_email, normalized_email):
+                    return self.get_account(username)
+            if self._password_store is not None:
+                return self._password_store.get_managed_account_by_email(
+                    normalized_email
+                )
+            return None
+
+        def list_accounts(self) -> list[Account]:
+            accounts = [
+                Account(
+                    username=username,
+                    email=self._normalized_emails[username],
+                    password_hash=self._effective_secret(username) or secret,
+                    source="environment",
+                )
+                for username, secret in self._normalized_users.items()
+            ]
+            if self._password_store is not None:
+                accounts.extend(self._password_store.list_managed_accounts())
+            return sorted(accounts, key=lambda account: account.username)
+
+        @override
+        def check_allowed(self, username, authentication=None) -> bool:
+            normalized = self.normalize_username(username)
+            return self.get_account(normalized) is not None
+
+        def create_account(
+            self, username: str, email: str, password: str, confirmation: str
+        ) -> tuple[bool, str]:
+            if not self.enable_signup:
+                return False, "Account creation is disabled on this Hub."
+            if self._password_store is None:
+                return False, "Account persistence is not configured on this Hub."
+
+            normalized_username = normalize_username_value(username)
+            if not validate_username_format(normalized_username):
+                return (
+                    False,
+                    f"Username must match {USERNAME_PATTERN}.",
+                )
+            if self.get_account(normalized_username) is not None:
+                return False, "That username is already in use."
+
+            normalized_email = normalize_email(email)
+            if not validate_email(normalized_email):
+                return False, "Only valid @stengg.com email addresses are allowed."
+            if self.get_account_by_email(normalized_email) is not None:
+                return False, "That email address is already in use."
+            if len(password) < self.minimum_password_length:
+                return (
+                    False,
+                    f"Password must be at least {self.minimum_password_length} characters long.",
+                )
+            if password != confirmation:
+                return False, "Password and confirmation do not match."
+
+            try:
+                self._password_store.create_managed_account(
+                    normalized_username,
+                    normalized_email,
+                    hash_password(password),
+                )
+            except sqlite3.IntegrityError:
+                return False, "That username or email address is already in use."
+
+            self.log.info(
+                "Created self-registered JupyterHub account %s (%s)",
+                normalized_username,
+                normalized_email,
+            )
+            return True, "Account created. You can now sign in."
+
+        def _set_account_password(
+            self, username: str, new_password: str
+        ) -> tuple[bool, str]:
+            account = self.get_account(username)
+            if account is None:
+                return False, "Account does not exist."
+            if len(new_password) < self.minimum_password_length:
+                return (
+                    False,
+                    f"New password must be at least {self.minimum_password_length} characters long.",
+                )
+            new_hash = hash_password(new_password)
+            if self._password_store is None:
+                return False, "Password persistence is not configured on this Hub."
+            if account.source == "environment":
+                env_secret = self._normalized_users[account.username]
+                self._password_store.set_password(
+                    account.username, new_hash, env_secret
+                )
+            elif not self._password_store.update_managed_password(
+                account.username, new_hash
+            ):
+                return False, "Account no longer exists."
+            return True, "Password updated."
 
         def change_password(
             self,
@@ -549,8 +1500,8 @@ if (
                 return False, "Self-service password changes are disabled on this Hub."
 
             normalized = self.normalize_username(username.strip())
-            env_secret = self._normalized_users.get(normalized)
-            if env_secret is None:
+            account = self.get_account(normalized)
+            if account is None:
                 return False, "Account is not managed by this authenticator."
 
             if self._limiter.is_locked(normalized):
@@ -584,22 +1535,160 @@ if (
             if verify_password(new_password, effective):
                 return False, "New password must be different from your current password."
 
-            new_hash = hash_password(new_password)
-            self._password_store.set_password(normalized, new_hash, env_secret)
+            ok, message = self._set_account_password(normalized, new_password)
+            if not ok:
+                return ok, message
             self.log.info("Password updated for user %s", normalized)
             return True, "Your password has been updated."
+
+        def admin_reset_password(
+            self, username: str, *, length: int = 22
+        ) -> tuple[bool, str, str | None]:
+            account = self.get_account(username)
+            if account is None:
+                return False, "Account does not exist.", None
+            generated = generate_random_password(length)
+            ok, message = self._set_account_password(account.username, generated)
+            if not ok:
+                return False, message, None
+            self.log.warning(
+                "Administrator generated a replacement password for user %s",
+                account.username,
+            )
+            return (
+                True,
+                f"Password reset for {account.username}. Copy it now; it is shown once.",
+                generated,
+            )
+
+        def reset_base_url(self, *, fallback: str) -> str:
+            configured = self.password_reset_public_url.strip().rstrip("/")
+            base = configured or fallback.rstrip("/")
+            if not base.endswith("/hub"):
+                base = f"{base}/hub"
+            return base
+
+        def request_password_reset(self, email: str, reset_base_url: str) -> bool:
+            if self._password_store is None or self._reset_delivery is None:
+                self.log.warning(
+                    "Password reset requested but delivery is disabled or unconfigured"
+                )
+                return False
+            account = self.get_account_by_email(email)
+            if account is None:
+                return False
+
+            try:
+                reset = self._password_store.create_reset(
+                    account.username,
+                    account.email,
+                    lifetime_seconds=self.password_reset_lifetime_seconds,
+                    max_attempts=self.password_reset_max_attempts,
+                    cooldown_seconds=self.password_reset_request_cooldown_seconds,
+                )
+            except PasswordResetThrottledError:
+                self.log.info(
+                    "Password reset request throttled for user %s", account.username
+                )
+                return False
+            message = PasswordResetMessage(
+                username=account.username,
+                email=account.email,
+                code=reset.code,
+                reset_url=(
+                    f"{reset_base_url.rstrip('/')}/reset-password/"
+                    f"{reset.request_id}/{reset.token}"
+                ),
+                expires_at=reset.expires_at,
+            )
+            try:
+                self._reset_delivery.send(message)
+            except (OSError, smtplib.SMTPException, URLError, ValueError) as exc:
+                self._password_store.consume_reset(reset.request_id)
+                self.log.error(
+                    "Could not deliver password reset for user %s: %s",
+                    account.username,
+                    exc,
+                )
+                return False
+            self.log.info("Issued password reset for user %s", account.username)
+            return True
+
+        def verify_reset_url(
+            self, request_id: str, reset_token: str
+        ) -> str | None:
+            if self._password_store is None:
+                return None
+            return self._password_store.verify_reset_url(request_id, reset_token)
+
+        def verify_reset_code(
+            self, email: str, code: str
+        ) -> tuple[str, str] | None:
+            if (
+                self._password_store is None
+                or len(code) != PASSWORD_RESET_CODE_DIGITS
+                or not code.isdecimal()
+                or not validate_email(email)
+            ):
+                return None
+            account = self.get_account_by_email(email)
+            if account is None:
+                # Perform a dummy digest comparison for similar request timing.
+                hmac.compare_digest(
+                    _secret_digest(code), _secret_digest("0" * PASSWORD_RESET_CODE_DIGITS)
+                )
+                return None
+            return self._password_store.verify_reset_code(account.email, code)
+
+        def complete_password_reset(
+            self,
+            username: str,
+            request_id: str,
+            new_password: str,
+            confirmation: str,
+        ) -> tuple[bool, str]:
+            if self._password_store is None:
+                return False, "Password reset is not configured."
+            if not new_password:
+                return False, "New password must not be empty."
+            if new_password != confirmation:
+                return False, "New password and confirmation do not match."
+            if len(new_password) < self.minimum_password_length:
+                return (
+                    False,
+                    f"New password must be at least {self.minimum_password_length} characters long.",
+                )
+            if not self._password_store.consume_reset(request_id):
+                return False, "The reset request is invalid or has already been used."
+            ok, message = self._set_account_password(username, new_password)
+            if not ok:
+                return False, message
+            self.log.info("Completed password reset for user %s", username)
+            return True, "Your password has been reset. You can now sign in."
 
         @override
         def get_handlers(self, app: Any) -> list[tuple[str, Any]]:
             handlers = list(super().get_handlers(app))
             if self._password_store is not None:
                 handlers.append((r"/change-password", ChangePasswordHandler))
+                handlers.append((r"/admin/user-emails", AdminUserEmailsHandler))
+                handlers.append(
+                    (r"/reset-password/([^/]+)/([^/]+)", ResetPasswordHandler)
+                )
+                handlers.append((r"/reset-password", ResetPasswordHandler))
+                if self.enable_signup:
+                    handlers.append((r"/signup", SignUpHandler))
+                if self._reset_delivery is not None:
+                    handlers.append((r"/forgot-password", ForgotPasswordHandler))
+                handlers.append(
+                    (r"/admin/reset-password", AdminResetPasswordHandler)
+                )
             return handlers
 
         @override
         async def authenticate(
             self, handler: Any, data: Mapping[str, Any]
-        ) -> str | None:
+        ) -> dict[str, Any] | None:
             raw_username = str(data.get("username") or "").strip()
             password = str(data.get("password") or "")
             if not raw_username or not password:
@@ -621,7 +1710,13 @@ if (
 
             if verify_password(password, stored):
                 self._limiter.reset(username)
-                return username
+                account = self.get_account(username)
+                return {
+                    "name": username,
+                    "user_info": {
+                        "email": account.email if account else "",
+                    },
+                }
 
             attempts = self._limiter.record_failure(username)
             self.log.warning(

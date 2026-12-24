@@ -13,8 +13,10 @@ if _CONFIG_DIR not in sys.path:
 from env_authenticator import (
     USERNAME_PATTERN,
     EnvAuthenticator,
+    load_user_emails,
     load_users,
     parse_admin_users,
+    validate_provisioned_emails,
 )
 
 log = logging.getLogger("jupyterhub.config")
@@ -34,6 +36,12 @@ USERS = load_users(
     raw_env=os.getenv("JUPYTERHUB_USERS", ""),
     users_file=os.getenv("JUPYTERHUB_USERS_FILE") or None,
 )
+USER_EMAILS = load_user_emails(
+    raw_env=os.getenv("JUPYTERHUB_USER_EMAILS", ""),
+    users_env=os.getenv("JUPYTERHUB_USERS", ""),
+    users_file=os.getenv("JUPYTERHUB_USERS_FILE") or None,
+)
+validate_provisioned_emails(USERS, USER_EMAILS)
 ADMIN_USERS = parse_admin_users(os.getenv("ADMIN_USERS", ""))
 
 if not USERS:
@@ -81,16 +89,48 @@ c.JupyterHub.token_signing_keys_dir = str(appdata_dir / "jupyterhub_token_keys")
 c.JupyterHub.authenticator_class = EnvAuthenticator
 c.JupyterHub.template_paths = [str(Path(_CONFIG_DIR) / "templates")]
 c.EnvAuthenticator.users = USERS
+c.EnvAuthenticator.user_emails = USER_EMAILS
 c.EnvAuthenticator.password_db_path = str(sqlite_path)
 c.EnvAuthenticator.minimum_password_length = int(
     os.getenv("JUPYTERHUB_MIN_PASSWORD_LENGTH", "8")
 )
+c.EnvAuthenticator.enable_signup = os.getenv(
+    "JUPYTERHUB_ENABLE_SIGNUP", "true"
+).lower() in {"1", "true", "yes", "on"}
 c.EnvAuthenticator.allowed_failed_logins = int(
     os.getenv("JUPYTERHUB_ALLOWED_FAILED_LOGINS", "5")
 )
 c.EnvAuthenticator.lockout_seconds = int(
     os.getenv("JUPYTERHUB_LOCKOUT_SECONDS", "600")
 )
+c.EnvAuthenticator.password_reset_delivery = os.getenv(
+    "JUPYTERHUB_PASSWORD_RESET_DELIVERY", "disabled"
+).lower()
+c.EnvAuthenticator.password_reset_public_url = public_url
+c.EnvAuthenticator.password_reset_lifetime_seconds = int(
+    os.getenv("JUPYTERHUB_PASSWORD_RESET_LIFETIME_SECONDS", "7200")
+)
+c.EnvAuthenticator.password_reset_max_attempts = int(
+    os.getenv("JUPYTERHUB_PASSWORD_RESET_MAX_ATTEMPTS", "5")
+)
+c.EnvAuthenticator.password_reset_request_cooldown_seconds = int(
+    os.getenv("JUPYTERHUB_PASSWORD_RESET_REQUEST_COOLDOWN_SECONDS", "60")
+)
+c.EnvAuthenticator.smtp_host = os.getenv("JUPYTERHUB_SMTP_HOST", "")
+c.EnvAuthenticator.smtp_port = int(os.getenv("JUPYTERHUB_SMTP_PORT", "587"))
+c.EnvAuthenticator.smtp_username = os.getenv("JUPYTERHUB_SMTP_USERNAME", "")
+c.EnvAuthenticator.smtp_password = os.getenv("JUPYTERHUB_SMTP_PASSWORD", "")
+c.EnvAuthenticator.smtp_sender = os.getenv(
+    "JUPYTERHUB_SMTP_SENDER", "jupyterhub@stengg.com"
+)
+c.EnvAuthenticator.smtp_use_ssl = os.getenv(
+    "JUPYTERHUB_SMTP_USE_SSL", "false"
+).lower() in {"1", "true", "yes", "on"}
+c.EnvAuthenticator.smtp_use_tls = os.getenv(
+    "JUPYTERHUB_SMTP_USE_TLS", "true"
+).lower() in {"1", "true", "yes", "on"}
+c.EnvAuthenticator.reset_api_url = os.getenv("JUPYTERHUB_RESET_API_URL", "")
+c.EnvAuthenticator.reset_api_token = os.getenv("JUPYTERHUB_RESET_API_TOKEN", "")
 c.Authenticator.allow_all = False
 c.Authenticator.allowed_users = set(USERS)
 c.Authenticator.admin_users = ADMIN_USERS & set(USERS)

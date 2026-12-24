@@ -1,0 +1,16 @@
+{% extends "templates/login.html" %}
+
+{% block login_terms %}
+  {{ super() }}
+  <div class="text-center mt-3">
+    {% if authenticator.password_reset_delivery != "disabled" %}
+      <a href="{{ base_url }}forgot-password">Forgot password?</a>
+    {% endif %}
+    {% if authenticator.enable_signup %}
+      {% if authenticator.password_reset_delivery != "disabled" %}
+        <span class="mx-2">·</span>
+      {% endif %}
+      <a href="{{ base_url }}signup">Create account</a>
+    {% endif %}
+  </div>
+{% endblock login_terms %}

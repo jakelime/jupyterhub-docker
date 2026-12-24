@@ -5,4 +5,9 @@
   <li class="nav-item">
     <a class="nav-link" href="{{ base_url }}change-password">Change Password</a>
   </li>
+  {% if user.admin %}
+    <li class="nav-item">
+      <a class="nav-link" href="{{ base_url }}admin/reset-password">Reset User Password</a>
+    </li>
+  {% endif %}
 {% endblock nav_bar_left_items %}
