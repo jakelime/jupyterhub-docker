@@ -1,7 +1,5 @@
 """Focused unit tests for env_authenticator."""
 
-from __future__ import annotations
-
 import asyncio
 import importlib
 import json
@@ -61,6 +59,12 @@ def test_parse_users_env_rejects_invalid_entries() -> None:
 
     with pytest.raises(ValueError, match="Empty password"):
         env_authenticator.parse_users_env("alice:")
+
+    with pytest.raises(ValueError, match="Duplicate username"):
+        env_authenticator.parse_users_env("Alice:secret1,alice:secret2")
+
+    with pytest.raises(ValueError, match="Duplicate username"):
+        env_authenticator.parse_users_env(json.dumps({"Alice": "s1", "alice": "s2"}))
 
 
 def test_load_users_file_overrides_env(tmp_path: Path) -> None:

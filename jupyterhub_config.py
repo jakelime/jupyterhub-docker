@@ -26,7 +26,7 @@ BASE_URL = f"/{APPPREFIX_JUPYTERHUB}" if APPPREFIX_JUPYTERHUB else "/"
 
 DOCKER_NETWORK_NAME = os.getenv("DOCKER_NETWORK_NAME", "jfc_net")
 DOCKER_SPAWNER_IMAGE = os.getenv(
-    "DOCKER_SPAWNER_IMAGE", "quay.io/jupyter/minimal-notebook:python-3.13.11"
+    "DOCKER_SPAWNER_IMAGE", "quay.io/jupyter/base-notebook:x86_64-python-3.14.11"
 )
 DOCKER_SPAWNER_PULL_POLICY = os.getenv("DOCKER_SPAWNER_PULL_POLICY", "ifnotpresent")
 

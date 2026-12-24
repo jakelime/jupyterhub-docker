@@ -6,10 +6,10 @@ Launch a JupyterHub 6.3.x instance with `DockerSpawner`, SQLite persistence, idl
 
 Accounts are declared in `.env.docker` (or an optional JSON file under `/mounted-secrets`) and take effect automatically on `docker compose up -d` — no manual signup or UI approval is required.
 
-1. Generate an `scrypt` password hash (uses Python stdlib only; no `$` characters so it is safe in `.env` and Docker Compose):
+1. Generate an `scrypt` password hash (uses Python 3.14 stdlib only; no `$` characters so it is safe in `.env` and Docker Compose):
 
    ```bash
-   python3 src-jupyterhub/env_authenticator.py hash-password --username jfroot
+   uv run python src-jupyterhub/env_authenticator.py hash-password --username jfroot
    ```
 
 2. Add the generated `username:scrypt:...` entries to `src-jupyterhub/.env.docker`:
